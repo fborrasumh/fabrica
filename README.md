@@ -13,12 +13,27 @@ RediseñIA (responsable) ──un clic──▶ Apps Script ──▶ Hoja «Fic
                   doi.yml (cada noche) ▶ Zenodo ▶ CITATION.cff + DOI en el README ▶ «Publicada con DOI»
 ```
 
+## Cantidad mínima de contenido
+Para cada patrón que el responsable acepta en su ficha, `fabrica.json → minimos` fija cuántos contenidos tiene que traer la app: en total y por cada RA que la ficha vincula a ese patrón. Por ejemplo, al menos 12 problemas con pistas y 3 por RA. Claude lo comprueba antes de terminar (`fabrica.py minimos`) y la fábrica no publica una app que no llegue. Los valores se cambian en `fabrica.json`: más contenido es más práctica para el alumnado, y también más revisión para el responsable.
+
+## Revisión de cada contenido por el responsable
+Cada app lista en `revision.json` todos sus contenidos revisables (casos, ítems con su solución, imágenes, textos clínicos…), con un id estable. Todos empiezan «pendiente».
+1. El responsable abre el panel del profesorado de su app → **Revisión**, ve cada contenido como lo verá el alumnado y decide: **Revisado**, **Corregir** (con una nota de qué cambiar), **Retirar** o dejarlo **Pendiente**.
+2. Pulsa **Enviar la revisión**. El receptor solo la acepta del mismo correo @umh.es que firmó la ficha en RediseñIA, y la anota en la pestaña **Revisiones** de la hoja.
+3. Cada 3 horas, el flujo *Aplicar la revisión del responsable*:
+   - guarda las decisiones en el `revision.json` de la app: lo retirado deja de verse y lo revisado pierde la etiqueta «Pendiente de revisión»;
+   - si hay algo que corregir, Claude Code lo corrige según la nota, sin tocar ids ni otros contenidos; lo corregido vuelve a «pendiente» para que el responsable vea la versión nueva, y el detalle queda en `docs/`;
+   - pone la app en «Para revisar» con lo que falta o, cuando ya no queda nada pendiente, en «Revisada».
+4. Esa noche se acuña el DOI. El DOI no se acuña mientras quede algún contenido sin revisar, aunque alguien ponga «Revisada» a mano.
+
+Mientras tanto, el alumnado ve los contenidos pendientes con su etiqueta, y nunca cuentan para la evaluación.
+
 ## Estados de la hoja «Apps»
 | Estado | Quién lo pone | Qué pasa |
 |---|---|---|
 | En construcción | la fábrica | Claude Code está trabajando |
 | Para revisar | la fábrica | la app está en línea con el aviso «pendiente de revisión» |
-| Revisada | el responsable o la coordinación | esa noche se acuña el DOI y se quita el aviso |
+| Revisada | la fábrica, cuando el responsable ha revisado todos los contenidos | esa noche se acuña el DOI y se quita el aviso |
 | Publicada con DOI | la fábrica | terminado |
 | Error | la fábrica | el enlace de la nota lleva al registro; lo construido queda 14 días como artefacto |
 | Reintentar | la coordinación | la asignatura vuelve a la cola (se reconstruye sobre el mismo repo, sin perder historial) |
@@ -56,7 +71,7 @@ Con la variable `ORG` = `fborrasumh`, la fábrica crea los repos en la cuenta de
 - Se construye de una en una para no agotar el límite de uso y no mezclar errores.
 
 ## Pruebas
-`python3 tests/test_fabrica.py` recorre el ciclo completo con el receptor, GitHub y Zenodo simulados y un «Claude» simulado: 37 comprobaciones (organización y cuenta personal).
+`python3 tests/test_fabrica.py` recorre el ciclo completo con el receptor, GitHub y Zenodo simulados y un «Claude» simulado: comprobaciones de construcción, revisión de contenidos y DOI, en organización y en cuenta personal.
 
 ## Licencia
 MIT. La skill `skill/forja-app-builder` es de Fernando Borrás Rocher (UMH).

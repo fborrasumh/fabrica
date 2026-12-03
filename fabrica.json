@@ -1,6 +1,49 @@
 {
-  "autor_fijo": {"name": "Fernando Borrás Rocher", "orcid": "0000-0002-5519-4573", "affiliation": "Universidad Miguel Hernández de Elche"},
+  "autor_fijo": {
+    "name": "Fernando Borrás Rocher",
+    "orcid": "0000-0002-5519-4573",
+    "affiliation": "Universidad Miguel Hernández de Elche"
+  },
   "afiliacion_por_defecto": "Universidad Miguel Hernández de Elche",
   "max_por_tanda": 2,
-  "palabras_clave": ["MedicinIA", "RediseñIA", "Universidad Miguel Hernández", "IA en docencia", "forja-app-builder"]
+  "palabras_clave": [
+    "MedicinIA",
+    "RediseñIA",
+    "Universidad Miguel Hernández",
+    "IA en docencia",
+    "forja-app-builder"
+  ],
+  "minimos": {
+    "_nota": "Mínimo de contenidos revisables por patrón elegido en la ficha: total y por cada RA al que la ficha vincula el patrón. Súbelos o bájalos aquí; cuantos más, más tiene que revisar el responsable.",
+    "paciente": {
+      "nombre": "casos de paciente simulado",
+      "total": 6,
+      "por_ra": 2
+    },
+    "tutor": {
+      "nombre": "problemas o casos con pistas graduadas",
+      "total": 12,
+      "por_ra": 3
+    },
+    "lab": {
+      "nombre": "casos o ejercicios del laboratorio o simulador",
+      "total": 10,
+      "por_ra": 3
+    },
+    "imagen": {
+      "nombre": "imágenes o casos de diagnóstico por imagen",
+      "total": 12,
+      "por_ra": 3
+    },
+    "rubrica": {
+      "nombre": "tareas con rúbrica",
+      "total": 3,
+      "por_ra": 1
+    },
+    "repaso": {
+      "nombre": "ítems de repaso con solución explicada",
+      "total": 60,
+      "por_ra": 8
+    }
+  }
 }

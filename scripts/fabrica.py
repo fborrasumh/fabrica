@@ -5,7 +5,7 @@ Lee la cola de fichas revisadas del receptor de RediseñIA (Apps Script), prepar
 material para Claude Code, comprueba la app que sale, la publica en ORG/<código> con
 GitHub Pages y, cuando el responsable la marca «Revisada», acuña su DOI en Zenodo.
 
-Subórdenes: cola · prepara · comprueba · publica · estado · doi
+Subórdenes: cola · prepara · comprueba · publica · estado · doi · revisiones · revision · cierra-revision
 Variables de entorno: REDISENIA_URL, REDISENIA_CLAVE, ORG, ORG_TOKEN, ZENODO_TOKEN,
 y para pruebas GITHUB_API, GIT_BASE, ZENODO_URL.
 """
@@ -75,6 +75,13 @@ def cmd_cola(a):
 
 
 # ---------- prepara ----------
+def rellena(plantilla, **campos):
+    """Sustituye solo {campo} conocidos: las plantillas llevan JSON con llaves que no se tocan."""
+    for k, v in campos.items():
+        plantilla = plantilla.replace('{' + k + '}', str(v))
+    return plantilla
+
+
 def autores(ficha):
     r = ficha.get('responsable') or {}
     lista = []
@@ -101,10 +108,16 @@ def cmd_prepara(a):
     (d / 'entrada' / 'guia-docente.txt').write_text(ficha['guia_texto'])
     (d / 'entrada' / 'especificacion.md').write_text(ficha.get('especificacion') or '')
     au = autores(ficha)
-    txt = (RAIZ / 'PROMPT.md').read_text().format(
+    mins = minimos_de(ficha)
+    (d / 'entrada' / 'minimos.json').write_text(json.dumps(mins, ensure_ascii=False, indent=1))
+    fab = d / '.fabrica'
+    (fab / 'scripts').mkdir(parents=True, exist_ok=True)
+    shutil.copy2(RAIZ / 'scripts' / 'fabrica.py', fab / 'scripts' / 'fabrica.py'); shutil.copy2(RAIZ / 'fabrica.json', fab / 'fabrica.json')
+    tabla = '\n'.join(f'- {m["nombre"]} (`patron: "{k}"`): al menos {m["total"]} en total' + (f' y al menos {m["por_ra"]} por cada uno de {", ".join(m["ra"])}' if m['ra'] else '') for k, m in mins.items()) or '- (la ficha no tiene patrones con mínimo)'
+    txt = rellena((RAIZ / 'PROMPT.md').read_text(),
         codigo=a.codigo, asignatura=asig.get('nombre', ''), titulacion=asig.get('titulacion') or 'titulación no consta',
         autores='; '.join(f'{x["name"]} ({x["affiliation"]}, ORCID {x["orcid"] or "sin ORCID"})' for x in au),
-        responsable=au[0]['name'], node_modules=a.node_modules)
+        responsable=au[0]['name'], node_modules=a.node_modules, receptor=env('REDISENIA_URL'), minimos=tabla)
     (d / 'PROMPT.md').write_text(txt)
     sk = d / '.claude' / 'skills' / 'forja-app-builder'
     if sk.exists():
@@ -176,11 +189,180 @@ def cmd_comprueba(a):
         r = subprocess.run(['node', '--check', str(js)], capture_output=True, text=True)
         if r.returncode:
             errores.append('all.js no compila: ' + r.stderr[:200])
+    errores += revision_inicial_errores(d, c, html)
+    mp = pathlib.Path(a.entrada) / 'minimos.json'
+    if mp.exists():
+        errores += minimos_errores(d, json.loads(mp.read_text()))
     if re.search(r'Nombre Apellido|…\s*\(quien aportó', (d / 'README.md').read_text()):
         errores.append('el README conserva texto de plantilla')
     if errores:
         raise Fallo('; '.join(errores))
     print(f'{c}: comprobaciones superadas')
+
+
+def lee_revision(d):
+    try:
+        r = json.loads((pathlib.Path(d) / 'revision.json').read_text())
+    except (OSError, ValueError):
+        return None
+    return r if r.get('formato') == 'revision/1' and isinstance(r.get('items'), dict) else None
+
+
+def revision_inicial_errores(d, c, html):
+    r, e = lee_revision(d), []
+    if not r:
+        return ['falta revision.json (formato revision/1) con los contenidos que debe revisar el responsable']
+    if str(r.get('codigo')) != c:
+        e.append(f'revision.json es de otra asignatura ({r.get("codigo")})')
+    if not r['items']:
+        e.append('revision.json no lista ningún contenido revisable')
+    if any(not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,119}', k) for k in r['items']):
+        e.append('revision.json tiene ids no válidos (solo minúsculas, números, guiones)')
+    if any(v.get('estado') != 'pendiente' for v in r['items'].values()):
+        e.append('en una app nueva todos los contenidos empiezan «pendiente»')
+    for k in list(r['items'])[:50]:
+        if k not in html:
+            e.append(f'el id «{k}» de revision.json no aparece en index.html'); break
+    for marca, msg in (('revision.json', 'la app no carga revision.json'), ('revision/1', 'la app no envía la revisión (formato revision/1)'),
+                       ('REVISABLES', 'falta REVISABLES en la app'), ('script.google.com', 'la app no apunta al receptor de revisiones')):
+        if marca not in html:
+            e.append(msg)
+    m = re.search(r"connect-src([^;\"]*)", html)
+    if m and "'self'" not in m.group(1):
+        e.append("la CSP no permite connect-src 'self' (no podría leer revision.json)")
+    return e
+
+
+def cuenta_revision(r):
+    est = [v.get('estado') for v in r['items'].values()]
+    return {k: est.count(k) for k in ('pendiente', 'revisado', 'corregir', 'retirado')}
+
+
+# ---------- revisión del responsable ----------
+def cmd_revisiones(a):
+    codigos = [str(x['codigo']) for x in receptor_get(accion='revisiones')['revisiones'] if re.fullmatch(r'[A-Za-z0-9_-]{1,39}', str(x['codigo']))]
+    salida = json.dumps(codigos); print(salida)
+    if env('GITHUB_OUTPUT'):
+        with open(env('GITHUB_OUTPUT'), 'a') as f:
+            f.write(f'codigos={salida}\n')
+
+
+def cmd_revision(a):
+    """Aplica la última revisión enviada por el responsable al revision.json del repo (sin publicar todavía)."""
+    d = pathlib.Path(a.dir); d.mkdir(parents=True, exist_ok=True); app = d / 'app'
+    q = receptor_get(accion='revision', codigo=a.codigo); rev, fila = q['revision'], q['fila']
+    if str(rev.get('codigo')) != a.codigo:
+        raise Fallo('la revisión es de otra asignatura')
+    if app.exists():
+        shutil.rmtree(app)
+    git('clone', '-q', remoto(a.org, a.codigo), str(app))
+    r = lee_revision(app)
+    if not r:
+        raise Fallo('el repo de la app no tiene revision.json: reconstrúyela con la fábrica actual («Reintentar»)')
+    hoy = __import__('datetime').date.today().isoformat(); quien = (rev.get('responsable') or {}).get('nombre', '')
+    aplicados, ignorados, corregir = 0, [], []
+    for it in rev.get('items') or []:
+        k, est = str(it.get('id')), it.get('estado')
+        if k not in r['items'] or est not in ('pendiente', 'revisado', 'corregir', 'retirado'):
+            ignorados.append(k); continue
+        r['items'][k].update(estado=est, fecha=hoy, por=quien, nota=str(it.get('nota') or '')[:1000])
+        aplicados += 1
+        if est == 'corregir':
+            corregir.append((k, r['items'][k].get('titulo', ''), r['items'][k]['nota']))
+    r.setdefault('historial', []).append({'fecha': hoy, 'responsable': quien, 'aplicados': aplicados, 'ignorados': ignorados[:50], **cuenta_revision(r)})
+    (app / 'revision.json').write_text(json.dumps(r, ensure_ascii=False, indent=1))
+    if corregir:
+        (d / 'CORRECCIONES.md').write_text('# Correcciones pedidas por el responsable\n\n' + '\n'.join(f'- `{k}` ({t}): {n}' for k, t, n in corregir) + '\n')
+        sk = d / '.claude' / 'skills' / 'forja-app-builder'
+        if not sk.exists():
+            shutil.copytree(RAIZ / 'skill' / 'forja-app-builder', sk)
+        (d / 'PROMPT_CORRECCION.md').write_text(rellena((RAIZ / 'PROMPT_CORRECCION.md').read_text(), codigo=a.codigo, node_modules=a.node_modules))
+    (d / 'fila.txt').write_text(str(fila))
+    print(f'{a.codigo}: {aplicados} decisiones aplicadas, {len(corregir)} a corregir, {len(ignorados)} ids desconocidos')
+    if env('GITHUB_OUTPUT'):
+        with open(env('GITHUB_OUTPUT'), 'a') as f:
+            f.write(f'corregir={"true" if corregir else "false"}\nfila={fila}\n')
+
+
+def cmd_cierra_revision(a):
+    """Comprueba, publica el revision.json (y las correcciones), marca la revisión aplicada y pone el estado de la app."""
+    d = pathlib.Path(a.dir); app = d / 'app'; fila = int((d / 'fila.txt').read_text())
+    r = lee_revision(app)
+    if not r:
+        raise Fallo('revision.json dañado tras la corrección')
+    html = (app / 'index.html').read_text()
+    if CLAVES.search(html):
+        raise Fallo('hay algo con forma de clave de API en index.html')
+    if not re.search(r'const EN_REVISION = (true|false);', html):
+        raise Fallo('falta la línea EN_REVISION en index.html')
+    faltan = [k for k in r['items'] if r['items'][k].get('estado') not in ('retirado',) and k not in html]
+    if faltan:
+        raise Fallo(f'la corrección ha quitado o renombrado ids: {", ".join(faltan[:10])}')
+    if (d / 'CORRECCIONES.md').exists():
+        # lo corregido vuelve a «pendiente»: el responsable tiene que ver la versión nueva
+        for v in r['items'].values():
+            if v.get('estado') == 'corregir':
+                v['estado'] = 'pendiente'; v['nota'] = 'Corregido por la fábrica, falta revisarlo: ' + v.get('nota', '')
+        (app / 'revision.json').write_text(json.dumps(r, ensure_ascii=False, indent=1))
+        (app / 'docs').mkdir(exist_ok=True)
+        hoy = __import__('datetime').date.today().isoformat()
+        shutil.copy2(d / 'CORRECCIONES.md', app / 'docs' / f'correcciones-{hoy}.md')
+    n = cuenta_revision(r)
+    git('add', '-A', cwd=app)
+    if subprocess.run(['git', 'diff', '--cached', '--quiet'], cwd=app).returncode:
+        git('-c', 'user.name=Fábrica MedicinIA', '-c', 'user.email=fabrica@users.noreply.github.com', 'commit', '-qm',
+            f'Revisión del responsable: {n["revisado"]} revisados, {n["retirado"]} retirados, {n["pendiente"]} pendientes', cwd=app)
+        git('push', '-q', 'origin', 'HEAD:main', cwd=app)
+    estado_post({'accion': 'revision_aplicada', 'codigo': a.codigo, 'fila': fila})
+    if n['pendiente'] == 0 and n['corregir'] == 0:
+        estado(a.codigo, 'Revisada', nota=f'Todo revisado por el responsable ({n["revisado"]} revisados, {n["retirado"]} retirados): esta noche se acuña el DOI')
+    else:
+        estado(a.codigo, 'Para revisar', nota=f'Quedan {n["pendiente"]} contenidos por revisar ({n["revisado"]} revisados, {n["retirado"]} retirados)')
+    print(f'{a.codigo}: revisión publicada · {n}')
+
+
+def estado_post(d):
+    d = {**d, 'clave': env('REDISENIA_CLAVE')}
+    r = http('POST', env('REDISENIA_URL'), json.dumps(d).encode(), {'Content-Type': 'text/plain;charset=utf-8'})
+    if not r.get('ok'):
+        raise Fallo(f'receptor ({d.get("accion")}): {r.get("error")}')
+
+
+# ---------- mínimos de contenido ----------
+def minimos_de(ficha):
+    """Por cada patrón aceptado en la ficha: cuántos contenidos hacen falta en total y por cada RA vinculado."""
+    out = {}
+    for p in (ficha.get('ficha') or {}).get('patrones') or []:
+        if not p or p.get('dec') not in ('acepto', 'cambio') or p.get('sinActividad'):
+            continue
+        m = CFG['minimos'].get(p.get('id'))
+        if m:
+            out[p['id']] = {'nombre': m['nombre'], 'total': m['total'], 'por_ra': m['por_ra'], 'ra': [str(x) for x in (p.get('ra') or [])]}
+    return out
+
+
+def minimos_errores(d, mins):
+    r = lee_revision(d)
+    if not r:
+        return ['falta revision.json']
+    e, items = [], [v for v in r['items'].values() if v.get('estado') != 'retirado']
+    for pid, m in mins.items():
+        suyos = [v for v in items if v.get('patron') == pid]
+        if len(suyos) < m['total']:
+            e.append(f'{m["nombre"]} ({pid}): hay {len(suyos)} y hacen falta al menos {m["total"]}')
+        for ra in m['ra']:
+            n = sum(1 for v in suyos if ra in [str(x) for x in (v.get('ra') or [])])
+            if n < m['por_ra']:
+                e.append(f'{m["nombre"]} ({pid}) para {ra}: hay {n} y hacen falta al menos {m["por_ra"]}')
+    return e
+
+
+def cmd_minimos(a):
+    mins = json.loads((pathlib.Path(a.entrada) / 'minimos.json').read_text())
+    e = minimos_errores(a.dir, mins)
+    if e:
+        raise Fallo('contenido insuficiente: ' + '; '.join(e))
+    print('mínimos de contenido cumplidos: ' + ', '.join(f'{k} ≥ {v["total"]}' for k, v in mins.items()))
 
 
 # ---------- publica ----------
@@ -272,6 +454,12 @@ def cmd_doi(a):
             with tempfile.TemporaryDirectory() as t:
                 w = pathlib.Path(t) / 'w'
                 git('clone', '-q', remoto(org, c), str(w))
+                rv = lee_revision(w)
+                if rv:
+                    n = cuenta_revision(rv)
+                    if n['pendiente'] or n['corregir']:
+                        estado(c, 'Para revisar', nota=f'No se acuña el DOI: quedan {n["pendiente"] + n["corregir"]} contenidos sin revisar en el panel del profesorado')
+                        print(f'{c}: quedan contenidos sin revisar, no se acuña el DOI'); continue
                 html = (w / 'index.html').read_text()
                 m = re.search(r'<title>([^<·|]+)', html); nombre = (m.group(1).strip() if m else c)
                 ficha = {'responsable': {'nombre': ap.get('responsable'), 'orcid': ap.get('orcid')}}
@@ -329,6 +517,11 @@ def main():
         p.add_argument('--' + k)
     p.set_defaults(f=cmd_estado)
     p = s.add_parser('doi'); p.add_argument('--org', required=True); p.set_defaults(f=cmd_doi)
+    p = s.add_parser('minimos'); p.add_argument('--dir', required=True); p.add_argument('--entrada', required=True); p.set_defaults(f=cmd_minimos)
+    p = s.add_parser('revisiones'); p.set_defaults(f=cmd_revisiones)
+    p = s.add_parser('revision'); p.add_argument('--codigo', required=True); p.add_argument('--dir', required=True); p.add_argument('--org', required=True)
+    p.add_argument('--node-modules', default='/tmp/nm/node_modules'); p.set_defaults(f=cmd_revision)
+    p = s.add_parser('cierra-revision'); p.add_argument('--codigo', required=True); p.add_argument('--dir', required=True); p.set_defaults(f=cmd_cierra_revision)
     a = ap.parse_args()
     try:
         a.f(a)
