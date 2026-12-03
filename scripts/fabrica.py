@@ -64,6 +64,14 @@ def cmd_cola(a):
     if env('GITHUB_OUTPUT'):
         with open(env('GITHUB_OUTPUT'), 'a') as f:
             f.write(f'codigos={salida}\n')
+    resumen = (f'**{len(codigos)} asignatura(s) en cola:** ' + ', '.join(codigos)) if codigos else (
+        '**Cola vacía: no se construye nada.** Para que una asignatura entre, en la hoja «RediseñIA · Control» → pestaña Fichas, '
+        'su fila vigente (Vigente = «Sí») debe tener «Revisada» en «Estado de revisión», y no debe tener ya una app en la pestaña Apps '
+        '(salvo que su estado sea «Reintentar»). También puedes lanzar el flujo con el código de la asignatura.')
+    print(resumen, file=sys.stderr)
+    if env('GITHUB_STEP_SUMMARY'):
+        with open(env('GITHUB_STEP_SUMMARY'), 'a') as f:
+            f.write(resumen + '\n')
 
 
 # ---------- prepara ----------
