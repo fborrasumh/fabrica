@@ -1,0 +1,6 @@
+{
+  "autor_fijo": {"name": "Fernando Borrás Rocher", "orcid": "0000-0002-5519-4573", "affiliation": "Universidad Miguel Hernández de Elche"},
+  "afiliacion_por_defecto": "Universidad Miguel Hernández de Elche",
+  "max_por_tanda": 2,
+  "palabras_clave": ["MedicinIA", "RediseñIA", "Universidad Miguel Hernández", "IA en docencia", "forja-app-builder"]
+}

@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+"""Fábrica de apps de asignatura (programa MedicinIA).
+
+Lee la cola de fichas revisadas del receptor de RediseñIA (Apps Script), prepara el
+material para Claude Code, comprueba la app que sale, la publica en ORG/<código> con
+GitHub Pages y, cuando el responsable la marca «Revisada», acuña su DOI en Zenodo.
+
+Subórdenes: cola · prepara · comprueba · publica · estado · doi
+Variables de entorno: REDISENIA_URL, REDISENIA_CLAVE, ORG, ORG_TOKEN, ZENODO_TOKEN,
+y para pruebas GITHUB_API, GIT_BASE, ZENODO_URL.
+"""
+import argparse, json, os, re, shutil, subprocess, sys, tempfile, urllib.error, urllib.parse, urllib.request, pathlib
+
+RAIZ = pathlib.Path(__file__).resolve().parent.parent
+CFG = json.loads((RAIZ / 'fabrica.json').read_text())
+env = lambda k, d=None: os.environ.get(k) or d
+GITHUB_API = env('GITHUB_API', 'https://api.github.com')
+ZENODO_URL = env('ZENODO_URL', 'https://zenodo.org')
+CLAVES = re.compile(r'sk-[A-Za-z0-9_-]{20,}|sk-ant-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,}|ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}')
+
+
+class Fallo(Exception):
+    pass
+
+
+def http(metodo, url, datos=None, cab=None, crudo=False):
+    cuerpo = datos if isinstance(datos, (bytes, type(None))) else json.dumps(datos).encode()
+    req = urllib.request.Request(url, data=cuerpo, method=metodo, headers=cab or {})
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            b = r.read()
+            return b if crudo else (json.loads(b) if b else {})
+    except urllib.error.HTTPError as e:
+        raise Fallo(f'{metodo} {url.split("?")[0]} → HTTP {e.code}: {e.read()[:300].decode("utf8", "replace")}')
+
+
+# ---------- receptor de RediseñIA ----------
+def receptor_get(**q):
+    q['clave'] = env('REDISENIA_CLAVE')
+    r = http('GET', env('REDISENIA_URL') + '?' + urllib.parse.urlencode(q))
+    if not r.get('ok'):
+        raise Fallo(f'receptor: {r.get("error")}')
+    return r
+
+
+def estado(codigo, est, **extra):
+    """Apps Script responde a POST con una redirección 302 que urllib sigue con GET: es lo esperado."""
+    d = {'accion': 'estado', 'clave': env('REDISENIA_CLAVE'), 'codigo': codigo, 'estado': est, **{k: v for k, v in extra.items() if v}}
+    r = http('POST', env('REDISENIA_URL'), json.dumps(d).encode(), {'Content-Type': 'text/plain;charset=utf-8'})
+    if not r.get('ok'):
+        raise Fallo(f'receptor (estado): {r.get("error")}')
+
+
+# ---------- cola ----------
+def cmd_cola(a):
+    lista = receptor_get(accion='pendientes', max=a.max or CFG['max_por_tanda'])['pendientes']
+    codigos = [str(p['codigo']) for p in lista if re.fullmatch(r'[A-Za-z0-9_-]{1,39}', str(p['codigo']))]
+    salida = json.dumps(codigos)
+    print(salida)
+    if env('GITHUB_OUTPUT'):
+        with open(env('GITHUB_OUTPUT'), 'a') as f:
+            f.write(f'codigos={salida}\n')
+
+
+# ---------- prepara ----------
+def autores(ficha):
+    r = ficha.get('responsable') or {}
+    lista = []
+    if r.get('nombre'):
+        lista.append({'name': r['nombre'].strip(), 'orcid': (r.get('orcid') or '').strip() or None, 'affiliation': CFG['afiliacion_por_defecto']})
+    fijo = CFG['autor_fijo']
+    if not any(x['orcid'] and x['orcid'] == fijo['orcid'] for x in lista):
+        lista.append(fijo)
+    return lista
+
+
+def cmd_prepara(a):
+    d = pathlib.Path(a.dir); (d / 'entrada').mkdir(parents=True, exist_ok=True)
+    ficha = receptor_get(accion='ficha', codigo=a.codigo)['ficha']
+    if not ficha.get('conformidad_mit'):
+        raise Fallo('la ficha no tiene la conformidad MIT del responsable (RediseñIA anterior a v1.1.0): pide que la reenvíe')
+    if len(ficha.get('guia_texto') or '') < 500:
+        raise Fallo('la ficha no trae la guía docente completa (RediseñIA anterior a v1.1.0): pide que la reenvíe')
+    asig = ficha.get('asignatura') or {}
+    if str(asig.get('codigo')) != a.codigo:
+        raise Fallo(f'el código de la ficha ({asig.get("codigo")}) no coincide con {a.codigo}')
+    (ficha.get('responsable') or {}).pop('correo', None)  # el correo no hace falta para construir
+    (d / 'entrada' / 'ficha.json').write_text(json.dumps(ficha, ensure_ascii=False, indent=2))
+    (d / 'entrada' / 'guia-docente.txt').write_text(ficha['guia_texto'])
+    (d / 'entrada' / 'especificacion.md').write_text(ficha.get('especificacion') or '')
+    au = autores(ficha)
+    txt = (RAIZ / 'PROMPT.md').read_text().format(
+        codigo=a.codigo, asignatura=asig.get('nombre', ''), titulacion=asig.get('titulacion') or 'titulación no consta',
+        autores='; '.join(f'{x["name"]} ({x["affiliation"]}, ORCID {x["orcid"] or "sin ORCID"})' for x in au),
+        responsable=au[0]['name'], node_modules=a.node_modules)
+    (d / 'PROMPT.md').write_text(txt)
+    sk = d / '.claude' / 'skills' / 'forja-app-builder'
+    if sk.exists():
+        shutil.rmtree(sk)
+    shutil.copytree(RAIZ / 'skill' / 'forja-app-builder', sk)
+    if not a.sin_estado:
+        estado(a.codigo, 'En construcción')
+    print(f'preparado {a.codigo} en {d}')
+
+
+# ---------- comprueba ----------
+MIT = '''MIT License
+
+Copyright (c) {anio} {autores}
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+'''
+
+
+def cmd_comprueba(a):
+    d = pathlib.Path(a.dir); org = a.org; c = a.codigo; errores = []
+    # LICENSE y CITATION.cff los pone la fábrica, con los autores de la ficha (no los inventa la IA)
+    au = autores(json.loads((pathlib.Path(a.entrada) / 'ficha.json').read_text()))
+    if (d / 'index.html').is_file():
+        m = re.search(r'<title>([^<·|]+)', (d / 'index.html').read_text()); nombre = m.group(1).strip() if m else c
+        (d / 'LICENSE').write_text(MIT.format(anio=__import__('datetime').date.today().year, autores=', '.join(x['name'] for x in au)))
+        (d / 'CITATION.cff').write_text(cff(nombre, au, None, f'https://github.com/{org}/{c}', '1.0.0'))
+    for f in ('index.html', 'README.md', 'LICENSE', 'CITATION.cff'):
+        if not (d / f).is_file():
+            errores.append(f'falta {f}')
+    if errores:
+        raise Fallo('; '.join(errores))
+    # enlaces: el andamiaje apunta a fborrasumh; la app vive en la organización
+    for f in ('README.md', 'CITATION.cff', 'index.html'):
+        p = d / f; s = p.read_text()
+        s2 = s.replace(f'fborrasumh.github.io/{c}', f'{org}.github.io/{c}').replace(f'github.com/fborrasumh/{c}', f'github.com/{org}/{c}')
+        if s2 != s:
+            p.write_text(s2)
+    html = (d / 'index.html').read_text()
+    if CLAVES.search(html) or CLAVES.search((d / 'README.md').read_text()):
+        errores.append('hay algo con forma de clave de API en index.html o README.md')
+    if 'const EN_REVISION = true;' not in html:
+        errores.append('falta «const EN_REVISION = true;» en index.html')
+    if len(html.encode()) > 3_000_000:
+        errores.append(f'index.html pesa {len(html.encode()) // 1024} KB (máx. 3 MB)')
+    for idioma in ('"es"', '"en"', '"pt"'):
+        if idioma not in html and idioma.replace('"', "'") not in html:
+            errores.append(f'no aparece el idioma {idioma}')
+    if re.search(r'WebLLM|ollama|LM Studio', html, re.I):
+        errores.append('incluye IA local')
+    js = d / 'all.js'
+    if js.is_file():
+        r = subprocess.run(['node', '--check', str(js)], capture_output=True, text=True)
+        if r.returncode:
+            errores.append('all.js no compila: ' + r.stderr[:200])
+    if re.search(r'Nombre Apellido|…\s*\(quien aportó', (d / 'README.md').read_text()):
+        errores.append('el README conserva texto de plantilla')
+    if errores:
+        raise Fallo('; '.join(errores))
+    print(f'{c}: comprobaciones superadas')
+
+
+# ---------- publica ----------
+def gh(metodo, ruta, datos=None):
+    return http(metodo, GITHUB_API + ruta, datos, {'Authorization': f'Bearer {env("ORG_TOKEN")}', 'Accept': 'application/vnd.github+json', 'Content-Type': 'application/json'})
+
+
+def git(*args, cwd=None):
+    r = subprocess.run(['git', *args], cwd=cwd, capture_output=True, text=True)
+    if r.returncode:
+        raise Fallo('git ' + args[0] + ': ' + (r.stderr or r.stdout).replace(env('ORG_TOKEN') or '\0', '***')[:300])
+    return r.stdout
+
+
+def remoto(org, repo):
+    base = env('GIT_BASE')
+    return f'{base}/{org}/{repo}.git' if base else f'https://x-access-token:{env("ORG_TOKEN")}@github.com/{org}/{repo}.git'
+
+
+def empuja(org, repo, origen, mensaje):
+    """Clona el repo si existe (para no perder historial al reconstruir), copia los ficheros y empuja."""
+    with tempfile.TemporaryDirectory() as t:
+        w = pathlib.Path(t) / 'w'
+        if subprocess.run(['git', 'clone', '-q', remoto(org, repo), str(w)], capture_output=True).returncode:
+            w.mkdir(); git('init', '-q', '-b', 'main', cwd=w); git('remote', 'add', 'origin', remoto(org, repo), cwd=w)
+        for f in pathlib.Path(origen).iterdir():
+            if f.name in ('.git', 'node_modules', '__pycache__'):
+                continue
+            dest = w / f.name
+            if dest.is_dir():
+                shutil.rmtree(dest)
+            (shutil.copytree if f.is_dir() else shutil.copy2)(f, dest)
+        git('add', '-A', cwd=w)
+        if not subprocess.run(['git', 'diff', '--cached', '--quiet'], cwd=w).returncode:
+            return False
+        git('-c', 'user.name=Fábrica MedicinIA', '-c', 'user.email=fabrica@users.noreply.github.com', 'commit', '-q', '-m', mensaje, cwd=w)
+        git('push', '-q', 'origin', 'HEAD:main', cwd=w)
+        return True
+
+
+def cmd_publica(a):
+    org, c, d = a.org, a.codigo, pathlib.Path(a.dir)
+    ficha = json.loads((pathlib.Path(a.entrada) / 'ficha.json').read_text()) if a.entrada else {}
+    asig = ficha.get('asignatura') or {}
+    url = f'https://{org}.github.io/{c}/'
+    datos = {'name': c, 'description': f'{c} {asig.get("nombre", "")} · app de asignatura (MedicinIA, UMH)'[:350], 'homepage': url, 'has_wiki': False}
+    try:  # organización; si «ORG» es una cuenta personal (p. ej. fborrasumh), /orgs responde 404 y se crea en la cuenta del token
+        try:
+            gh('POST', f'/orgs/{org}/repos', datos)
+        except Fallo as e:
+            if 'HTTP 404' not in str(e):
+                raise
+            gh('POST', '/user/repos', datos)
+    except Fallo as e:
+        if 'HTTP 422' not in str(e):  # 422: ya existe (reconstrucción)
+            raise
+    for f in ('AUTOPSIA.md', 'INFORME.md'):
+        if (d / f).exists():
+            (d / 'docs').mkdir(exist_ok=True); shutil.move(str(d / f), d / 'docs' / f)
+    empuja(org, c, d, f'App de la asignatura {c} generada por la fábrica a partir de la ficha de RediseñIA')
+    try:
+        gh('POST', f'/repos/{org}/{c}/pages', {'source': {'branch': 'main', 'path': '/'}})
+    except Fallo as e:
+        if 'HTTP 409' not in str(e):  # 409: Pages ya activo
+            raise
+    if not a.sin_estado:
+        estado(c, 'Para revisar', repo=f'{org}/{c}', url=url, nota='Revísala y pon «Revisada» en la hoja Apps para acuñar el DOI')
+    print(f'{c}: publicada en {url}')
+
+
+# ---------- doi ----------
+def cff(nombre, autores_, doi, url_repo, version):
+    lineas = ['cff-version: 1.2.0', 'message: "Si usas esta app, cítala así."', f'title: "{nombre}"', 'type: software', 'license: MIT',
+              f'version: "{version}"'] + ([f'doi: {doi}'] if doi else []) + [f'repository-code: "{url_repo}"', 'authors:']
+    for x in autores_:
+        partes = x['name'].split()
+        lineas += [f'  - given-names: "{partes[0]}"', f'    family-names: "{" ".join(partes[1:]) or partes[0]}"', f'    affiliation: "{x["affiliation"]}"']
+        if x.get('orcid'):
+            lineas.append(f'    orcid: "https://orcid.org/{x["orcid"]}"')
+    return '\n'.join(lineas) + '\n'
+
+
+def cmd_doi(a):
+    org = a.org; zt = {'Authorization': f'Bearer {env("ZENODO_TOKEN")}'}
+    apps = receptor_get(accion='para_doi')['apps']
+    for ap in apps:
+        c = str(ap['codigo'])
+        try:
+            with tempfile.TemporaryDirectory() as t:
+                w = pathlib.Path(t) / 'w'
+                git('clone', '-q', remoto(org, c), str(w))
+                html = (w / 'index.html').read_text()
+                m = re.search(r'<title>([^<·|]+)', html); nombre = (m.group(1).strip() if m else c)
+                ficha = {'responsable': {'nombre': ap.get('responsable'), 'orcid': ap.get('orcid')}}
+                au = autores(ficha)
+                (w / 'index.html').write_text(html.replace('const EN_REVISION = true;', 'const EN_REVISION = false;'))
+                git('-c', 'user.name=Fábrica MedicinIA', '-c', 'user.email=fabrica@users.noreply.github.com', 'commit', '-qam', 'Revisada por el responsable: se quita el aviso de revisión', cwd=w)
+                git('push', '-q', 'origin', 'HEAD:main', cwd=w)
+                zipb = shutil.make_archive(str(pathlib.Path(t) / c), 'zip', w)
+                dep = http('POST', f'{ZENODO_URL}/api/deposit/depositions', json.dumps({}).encode(), {**zt, 'Content-Type': 'application/json'})
+                with open(zipb, 'rb') as f:
+                    http('PUT', f'{dep["links"]["bucket"]}/{c}-v1.0.0.zip', f.read(), {**zt, 'Content-Type': 'application/octet-stream'})
+                meta = {'metadata': {
+                    'upload_type': 'software', 'title': f'{nombre}: app de la asignatura {c} {ap.get("asignatura", "")}'.strip(),
+                    'creators': [{'name': x['name'], 'affiliation': x['affiliation'], **({'orcid': x['orcid']} if x.get('orcid') else {})} for x in au],
+                    'description': f'<p>App de un solo HTML (español, inglés y portugués) para la asignatura {c} {ap.get("asignatura", "")} ({ap.get("titulacion", "")}), '
+                                   f'generada con forja-app-builder a partir de la ficha de rediseño con IA de su responsable (RediseñIA, programa MedicinIA) y revisada por él. '
+                                   f'Uso: <a href="{ap["url"]}">{ap["url"]}</a></p>',
+                    'license': 'MIT', 'version': '1.0.0', 'keywords': CFG['palabras_clave'],
+                    'related_identifiers': [{'identifier': f'https://github.com/{org}/{c}', 'relation': 'isSupplementTo', 'scheme': 'url'}]}}
+                http('PUT', f'{ZENODO_URL}/api/deposit/depositions/{dep["id"]}', json.dumps(meta).encode(), {**zt, 'Content-Type': 'application/json'})
+                pub = http('POST', f'{ZENODO_URL}/api/deposit/depositions/{dep["id"]}/actions/publish', None, zt)
+                doi = pub.get('conceptdoi') or pub.get('doi')
+                if not doi:
+                    raise Fallo('Zenodo no devolvió DOI')
+                (w / 'CITATION.cff').write_text(cff(nombre, au, doi, f'https://github.com/{org}/{c}', '1.0.0'))
+                rd = (w / 'README.md').read_text()
+                if doi not in rd:
+                    (w / 'README.md').write_text(f'[![DOI](https://zenodo.org/badge/DOI/{doi}.svg)](https://doi.org/{doi})\n\n' + rd)
+                git('add', '-A', cwd=w)
+                git('-c', 'user.name=Fábrica MedicinIA', '-c', 'user.email=fabrica@users.noreply.github.com', 'commit', '-qm', f'DOI {doi}', cwd=w)
+                git('push', '-q', 'origin', 'HEAD:main', cwd=w)
+            estado(c, 'Publicada con DOI', doi=doi)
+            print(f'{c}: DOI {doi}')
+        except Fallo as e:
+            print(f'{c}: ERROR {e}', file=sys.stderr)
+            estado(c, 'Error', nota=f'DOI: {e}'[:400])
+
+
+def cmd_estado(a):
+    estado(a.codigo, a.estado, repo=a.repo, url=a.url, nota=a.nota, doi=a.doi)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    s = ap.add_subparsers(dest='orden', required=True)
+    p = s.add_parser('cola'); p.add_argument('--max', type=int); p.set_defaults(f=cmd_cola)
+    p = s.add_parser('prepara'); p.add_argument('--codigo', required=True); p.add_argument('--dir', required=True)
+    p.add_argument('--node-modules', default='/tmp/nm/node_modules'); p.add_argument('--sin-estado', action='store_true'); p.set_defaults(f=cmd_prepara)
+    p = s.add_parser('comprueba'); p.add_argument('--codigo', required=True); p.add_argument('--dir', required=True); p.add_argument('--org', required=True)
+    p.add_argument('--entrada', required=True); p.set_defaults(f=cmd_comprueba)
+    p = s.add_parser('publica'); p.add_argument('--codigo', required=True); p.add_argument('--dir', required=True); p.add_argument('--org', required=True)
+    p.add_argument('--entrada'); p.add_argument('--sin-estado', action='store_true'); p.set_defaults(f=cmd_publica)
+    p = s.add_parser('estado'); p.add_argument('--codigo', required=True); p.add_argument('--estado', required=True)
+    for k in ('repo', 'url', 'nota', 'doi'):
+        p.add_argument('--' + k)
+    p.set_defaults(f=cmd_estado)
+    p = s.add_parser('doi'); p.add_argument('--org', required=True); p.set_defaults(f=cmd_doi)
+    a = ap.parse_args()
+    try:
+        a.f(a)
+    except Fallo as e:
+        print(f'ERROR: {e}', file=sys.stderr); sys.exit(1)
+
+
+if __name__ == '__main__':
+    main()
