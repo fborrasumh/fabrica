@@ -33,7 +33,7 @@ jobs:
     outputs:
       codigos: ${{ steps.c.outputs.codigos }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - id: c
         env:
           CODIGO_PEDIDO: ${{ inputs.codigo }}
@@ -58,9 +58,9 @@ jobs:
     env:
       CODIGO: ${{ matrix.codigo }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with: {node-version: '20'}
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with: {node-version: '24'}
       - name: Herramientas
         run: |
           npm install -g @anthropic-ai/claude-code
@@ -83,7 +83,7 @@ jobs:
         run: python3 scripts/fabrica.py publica --codigo "$CODIGO" --dir trabajo/app --org "$ORG" --entrada trabajo/entrada
       - name: Guardar lo construido (también si falla)
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: app-${{ matrix.codigo }}
           path: |

@@ -37,7 +37,11 @@ def http(metodo, url, datos=None, cab=None, crudo=False):
 # ---------- receptor de RediseñIA ----------
 def receptor_get(**q):
     q['clave'] = env('REDISENIA_CLAVE')
+    if not env('REDISENIA_URL') or not env('REDISENIA_CLAVE'):
+        raise Fallo('faltan los secretos REDISENIA_URL y/o REDISENIA_CLAVE')
     r = http('GET', env('REDISENIA_URL') + '?' + urllib.parse.urlencode(q))
+    if r.get('ok') and 'servicio' in r:
+        raise Fallo('el receptor de Apps Script es la versión anterior: pega el Code.gs v1.1, ejecuta configurar() y publica una versión nueva del despliegue')
     if not r.get('ok'):
         raise Fallo(f'receptor: {r.get("error")}')
     return r
